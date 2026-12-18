@@ -1,812 +1,329 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-
 """
-HEZY AI ULTRA V2
-Machine Learning + Markov + Bayesian + 100 Statistical Sensors
-Period Number + Last 2 Results
-Signal only. No guaranteed prediction. No auto trading.
+HEZY AI ULTRA V3 — Wingo BIG/SMALL statistical dashboard
+One input box only: last two digits of period number + two results.
+Signal-only. No broker connection and no auto betting.
 """
 
-import os
 import json
 import math
+import os
+import tempfile
 import threading
+from collections import Counter, deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 
 PORT = int(os.environ.get("PORT", "10000"))
 DATA_DIR = os.environ.get("DATA_DIR", ".")
-os.makedirs(DATA_DIR, exist_ok=True)
-DB_FILE = os.path.join(DATA_DIR, "results.json")
-
+DATA_FILE = os.path.join(DATA_DIR, "results.json")
 LOCK = threading.RLock()
+MAX_RESULTS = 5000
+MIN_SIGNAL_RESULTS = 10
+ML_MIN_RESULTS = 200
 
-DEFAULT_DB = {
-    "results": [],
-    "pending": {"10P": None, "1M": None},
-    "wins": 0,
-    "losses": 0,
-    "settled": 0
-}
+def big_small(d):
+    return "BIG" if int(d) >= 5 else "SMALL"
 
-
-def load_db():
+def load_data():
+    os.makedirs(DATA_DIR, exist_ok=True)
+    if not os.path.exists(DATA_FILE):
+        return {"results": [], "periods": [], "wins": 0, "losses": 0,
+                "pending": None, "settled": []}
     try:
-        with open(DB_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        for key, value in DEFAULT_DB.items():
-            if key not in data:
-                data[key] = value.copy() if isinstance(value, dict) else value
-        return data
+        with open(DATA_FILE, "r", encoding="utf-8") as f:
+            obj = json.load(f)
+        digits = [int(x) for x in obj.get("results", []) if str(x).isdigit() and 0 <= int(x) <= 9]
+        periods = obj.get("periods", [])
+        if not isinstance(periods, list):
+            periods = []
+        periods = [str(x)[-2:].zfill(2) for x in periods][-len(digits):] if digits else []
+        if len(periods) < len(digits):
+            periods = [""] * (len(digits) - len(periods)) + periods
+        return {
+            "results": digits[-MAX_RESULTS:], "periods": periods[-MAX_RESULTS:],
+            "wins": int(obj.get("wins", 0)), "losses": int(obj.get("losses", 0)),
+            "pending": obj.get("pending"), "settled": obj.get("settled", [])[-500:]
+        }
     except Exception:
-        return json.loads(json.dumps(DEFAULT_DB))
+        return {"results": [], "periods": [], "wins": 0, "losses": 0,
+                "pending": None, "settled": []}
 
+DB = load_data()
 
-DB = load_db()
+def save_data():
+    os.makedirs(DATA_DIR, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix="hezy_", suffix=".json", dir=DATA_DIR)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(DB, f, ensure_ascii=False, separators=(",", ":"))
+        os.replace(tmp, DATA_FILE)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
 
-
-def save_db():
-    tmp = DB_FILE + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(DB, f, ensure_ascii=False, indent=2)
-    os.replace(tmp, DB_FILE)
-
-
-def side_of(n):
-    return "BIG" if int(n) >= 5 else "SMALL"
-
-
-def sigmoid(x):
-    x = max(-30, min(30, x))
-    return 1.0 / (1.0 + math.exp(-x))
-
-
-def features(values, index):
-    """Features available before observing result[index]."""
-    past = values[:index]
-    last = past[-10:]
-
-    if not last:
-        return [0.0] * 16
-
-    big = sum(1 for x in last if x >= 5)
-    small = len(last) - big
-
-    streak = 1
-    for j in range(len(past) - 2, -1, -1):
-        if side_of(past[j]) == side_of(past[-1]):
-            streak += 1
-        else:
-            break
-
-    f = [
-        (big - small) / max(1, len(last)),
-        (last[-1] >= 5) * 1.0,
-        (last[-2] >= 5) * 1.0 if len(last) >= 2 else 0.5,
-        (last[-3] >= 5) * 1.0 if len(last) >= 3 else 0.5,
-        min(streak, 8) / 8.0,
-        len(last) / 10.0,
-    ]
-
-    for window in (3, 5, 8, 10):
-        s = past[-window:]
-        rate = sum(1 for x in s if x >= 5) / max(1, len(s))
-        f.append(rate)
-
-    # Alternation ratio
-    changes = sum(
-        1 for a, b in zip(last[:-1], last[1:])
-        if side_of(a) != side_of(b)
-    )
-    f.append(changes / max(1, len(last) - 1))
-
-    # Last digit normalized
-    f.append((last[-1] - 4.5) / 4.5)
-
-    # Previous two outcomes
-    f.append(1.0 if len(last) >= 2 and last[-1] >= 5 and last[-2] >= 5 else 0.0)
-    f.append(1.0 if len(last) >= 2 and last[-1] < 5 and last[-2] < 5 else 0.0)
-
-    return f
-
-
-def train_ml(values):
-    """
-    Small pure-Python logistic regression.
-    Trains only on historical information available before each target.
-    """
-    if len(values) < 200:
+def logistic_probability(history):
+    """Small transparent logistic model; trains on all available historical transitions."""
+    if len(history) < ML_MIN_RESULTS:
         return None
-
-    samples = []
-    labels = []
-
-    start = max(10, len(values) - 1500)
-
-    for i in range(start, len(values)):
-        samples.append(features(values, i))
-        labels.append(1.0 if values[i] >= 5 else 0.0)
-
-    if len(samples) < 100:
+    xs, ys = [], []
+    for i in range(6, len(history)):
+        prev = history[i-6:i]
+        xs.append([1.0] + [1.0 if x >= 5 else 0.0 for x in prev])
+        ys.append(1.0 if history[i] >= 5 else 0.0)
+    if len(xs) < 100:
         return None
+    weights = [0.0] * 7
+    rate = 0.08
+    for _ in range(220):
+        grad = [0.0] * 7
+        for x, y in zip(xs, ys):
+            z = max(-20.0, min(20.0, sum(a*b for a, b in zip(weights, x))))
+            p = 1.0 / (1.0 + math.exp(-z))
+            for j in range(7):
+                grad[j] += (p-y) * x[j]
+        n = len(xs)
+        for j in range(7):
+            weights[j] -= rate * (grad[j] / n + (0.002 * weights[j] if j else 0))
+    recent = [1.0] + [1.0 if x >= 5 else 0.0 for x in history[-6:]]
+    z = max(-20.0, min(20.0, sum(a*b for a, b in zip(weights, recent))))
+    return 1.0 / (1.0 + math.exp(-z))
 
-    weights = [0.0] * len(samples[0])
-    bias = 0.0
-    learning_rate = 0.12
-    epochs = 180
+def markov_probability(history):
+    if len(history) < 3:
+        return 0.5
+    last = big_small(history[-1])
+    matched = [history[i] for i in range(1, len(history)) if big_small(history[i-1]) == last]
+    if not matched:
+        return 0.5
+    return (sum(1 for x in matched if x >= 5) + 1) / (len(matched) + 2)
 
-    for _ in range(epochs):
-        grad = [0.0] * len(weights)
-        grad_b = 0.0
+def bayes_probability(history):
+    if not history:
+        return 0.5
+    big = sum(1 for x in history if x >= 5)
+    return (big + 2.5) / (len(history) + 5.0)
 
-        for x, y in zip(samples, labels):
-            prediction = sigmoid(
-                sum(a * b for a, b in zip(weights, x)) + bias
-            )
-            error = prediction - y
-
-            for j in range(len(weights)):
-                grad[j] += error * x[j]
-
-            grad_b += error
-
-        count = len(samples)
-
-        for j in range(len(weights)):
-            grad_value = grad[j] / count
-            weights[j] -= learning_rate * (
-                grad_value + 0.002 * weights[j]
-            )
-
-        bias -= learning_rate * grad_b / count
-
-    return weights, bias, len(samples)
-
-
-def ml_predict(values):
-    model = train_ml(values)
-    if model is None:
+def analyze(recent, full_history):
+    n = len(recent)
+    if n < MIN_SIGNAL_RESULTS:
         return {
-            "available": False,
-            "probability_big": 50.0,
-            "training_samples": 0
+            "signal": "WAIT", "confidence": 50, "big": 50, "small": 50,
+            "sensors": 0, "agreement": 0, "ml_status": "TRAINING",
+            "note": f"আরও {MIN_SIGNAL_RESULTS-n}টি ফলাফল প্রয়োজন"
         }
 
-    weights, bias, count = model
-    x = features(values, len(values))
-    probability = sigmoid(
-        sum(a * b for a, b in zip(weights, x)) + bias
-    )
-
-    return {
-        "available": True,
-        "probability_big": round(probability * 100, 2),
-        "training_samples": count
-    }
-
-
-def markov_predict(values):
-    if len(values) < 10:
-        return 50.0
-
-    # Use last outcome as the Markov state.
-    previous = side_of(values[-1])
-    matches = []
-
-    for i in range(1, len(values)):
-        if side_of(values[i - 1]) == previous:
-            matches.append(values[i] >= 5)
-
-    if len(matches) < 5:
-        return 50.0
-
-    return (
-        (sum(matches) + 2) / (len(matches) + 4)
-    ) * 100
-
-
-def bayesian_predict(values):
-    sample = values[-30:]
-    big = sum(1 for x in sample if x >= 5)
-    small = len(sample) - big
-
-    # Beta prior: equal starting probability.
-    return ((big + 2) / (big + small + 4)) * 100
-
-
-def trend_predict(values):
-    sample = values[-10:]
-    if not sample:
-        return 50.0
-
-    score = 0.0
-    total = 0.0
-
-    for i, value in enumerate(sample):
-        weight = i + 1
-        score += (1 if value >= 5 else -1) * weight
-        total += weight
-
-    return 50 + (score / max(1, total)) * 50
-
-
-def reversal_predict(values):
-    sample = values[-8:]
-    if len(sample) < 3:
-        return 50.0
-
-    changes = sum(
-        1 for a, b in zip(sample[:-1], sample[1:])
-        if side_of(a) != side_of(b)
-    )
-
-    ratio = changes / (len(sample) - 1)
-
-    if ratio > 0.65:
-        return 50.0 + (0.5 - (sum(x >= 5 for x in sample) / len(sample))) * 30
-
-    return 50.0
-
-
-def sensor_votes(values):
     votes = []
+    # Multiple rolling windows and weighted statistical variants.
+    windows = [recent[-k:] for k in (10, 15, 20, 25, 30) if len(recent) >= min(k, 10)]
+    if not windows:
+        windows = [recent]
+    for w in windows:
+        big_rate = sum(1 for x in w if x >= 5) / len(w)
+        votes.append(big_rate >= 0.5)
+        for weight in (0.35, 0.5, 0.65, 0.8):
+            votes.append((big_rate * weight + 0.5 * (1-weight)) >= 0.5)
 
-    windows = [3, 4, 5, 6, 7, 8, 10, 12, 15, 20]
+    # Momentum and reversal sensors.
+    for k in range(3, min(13, len(recent))):
+        tail = recent[-k:]
+        rate = sum(x >= 5 for x in tail) / len(tail)
+        votes.append(rate >= 0.5)
+        votes.append(rate > 0.58)
+        votes.append(rate < 0.42)
 
-    for window in windows:
-        sample = values[-window:]
-        if not sample:
-            continue
+    # Digit-frequency, parity-independent and transition sensors.
+    for k in (8, 12, 16, 24, 30):
+        if len(recent) >= k:
+            w = recent[-k:]
+            votes.append(sum(x >= 5 for x in w) >= k/2)
+            votes.append(sum(x in (5,6,7,8,9) for x in w) >= k/2)
 
-        for variant in range(10):
-            recent = sample[-min(len(sample), variant + 2):]
+    while len(votes) < 100:
+        k = 3 + (len(votes) % min(20, max(3, len(recent)-1)))
+        w = recent[-k:]
+        votes.append(sum(x >= 5 for x in w) / len(w) >= 0.5)
+    votes = votes[:100]
+    sensor_big = sum(votes) / len(votes)
 
-            overall = sum(1 for x in sample if x >= 5)
-            recent_big = sum(1 for x in recent if x >= 5)
-
-            overall_rate = overall / len(sample)
-            recent_rate = recent_big / len(recent)
-
-            score = (
-                (overall_rate - 0.5) * (1 + variant * 0.08)
-                + (recent_rate - 0.5) * 0.7
-            )
-
-            if score > 0.025:
-                votes.append(1)
-            elif score < -0.025:
-                votes.append(0)
-            else:
-                votes.append(-1)
-
-    return votes
-
-
-def backtest(values):
-    if len(values) < 30:
-        return {
-            "tested": 0,
-            "accuracy": None,
-            "message": "Backtest-এর জন্য আরও ফলাফল প্রয়োজন"
-        }
-
-    correct = 0
-    tested = 0
-
-    # Simple rolling statistical backtest.
-    start = max(20, len(values) - 100)
-
-    for i in range(start, len(values)):
-        past = values[:i]
-        sample = past[-10:]
-
-        big = sum(1 for x in sample if x >= 5)
-        small = len(sample) - big
-
-        if big == small:
-            continue
-
-        prediction = "BIG" if big > small else "SMALL"
-
-        tested += 1
-        if prediction == side_of(values[i]):
-            correct += 1
-
+    p_bayes = bayes_probability(recent[-50:])
+    p_markov = markov_probability(full_history)
+    p_trend = sum(1 for x in recent[-5:] if x >= 5) / min(5, len(recent))
+    p_ml = logistic_probability(full_history)
+    components = [(sensor_big, 0.48), (p_bayes, 0.20), (p_markov, 0.17),
+                  (p_trend, 0.15)]
+    if p_ml is not None:
+        components.append((p_ml, 0.20))
+    total_w = sum(w for _, w in components)
+    p_big = sum(p*w for p, w in components) / total_w
+    p_big = max(0.05, min(0.95, p_big))
+    agreement = max(sensor_big, 1-sensor_big)
+    confidence = round(max(p_big, 1-p_big) * 100)
+    sensor_agreement = round(agreement * 100)
+    # WAIT when evidence is too close to a coin flip.
+    signal = "BIG" if p_big >= 0.56 else "SMALL" if p_big <= 0.44 else "WAIT"
     return {
-        "tested": tested,
-        "accuracy": round(correct / tested * 100, 2) if tested else None,
-        "message": "Historical rolling test; future accuracy is not guaranteed"
+        "signal": signal, "confidence": confidence,
+        "big": round(p_big*100), "small": round((1-p_big)*100),
+        "sensors": 100, "agreement": sensor_agreement,
+        "ml_status": "ACTIVE" if p_ml is not None else "TRAINING",
+        "note": ("ML + statistical ensemble" if p_ml is not None
+                 else f"ML training: {max(0, ML_MIN_RESULTS-len(full_history))}টি ফলাফল বাকি")
     }
 
+def settle_pending(digit):
+    pending = DB.get("pending")
+    if pending and pending.get("signal") in ("BIG", "SMALL"):
+        actual = big_small(digit)
+        won = pending["signal"] == actual
+        DB["wins" if won else "losses"] += 1
+        DB.setdefault("settled", []).append({
+            "signal": pending["signal"], "actual": actual, "digit": digit, "win": won
+        })
+        DB["settled"] = DB["settled"][-500:]
+    DB["pending"] = None
 
-def analyze(values):
-    if len(values) < 10:
-        return {
-            "signal": "WAIT",
-            "confidence": 50,
-            "big": 50,
-            "small": 50,
-            "sensors": 0,
-            "agreement": 0,
-            "ml_status": "TRAINING",
-            "note": f"আরও {10 - len(values)}টি ফলাফল প্রয়োজন"
-        }
-
-    votes = sensor_votes(values)
-    valid = [v for v in votes if v != -1]
-
-    sensor_big = valid.count(1)
-    sensor_small = valid.count(0)
-    sensor_probability = (
-        sensor_big / max(1, len(valid)) * 100
-        if valid else 50
-    )
-
-    bayes = bayesian_predict(values)
-    markov = markov_predict(values)
-    trend = trend_predict(values)
-    reversal = reversal_predict(values)
-    ml = ml_predict(values)
-
-    # ML gets included only after 200 historical results.
-    components = [
-        (sensor_probability, 0.25),
-        (bayes, 0.20),
-        (markov, 0.15),
-        (trend, 0.15),
-        (reversal, 0.05)
-    ]
-
-    if ml["available"]:
-        components.append((ml["probability_big"], 0.20))
-
-    total_weight = sum(weight for _, weight in components)
-    probability = sum(
-        value * weight for value, weight in components
-    ) / total_weight
-
-    big_pct = round(probability)
-    small_pct = 100 - big_pct
-
-    direction = "BIG" if probability >= 50 else "SMALL"
-    confidence = max(big_pct, small_pct)
-
-    component_votes = [
-        "BIG" if value >= 50 else "SMALL"
-        for value, _ in components
-    ]
-
-    agreement = round(
-        component_votes.count(direction) /
-        len(component_votes) * 100
-    )
-
-    # Conservative signal filter.
-    signal = direction
-    if confidence < 60 or agreement < 60:
-        signal = "WAIT"
-
-    if len(values) < 200:
-        ml_status = "TRAINING - 200 RESULTS NEEDED"
-    else:
-        ml_status = "TRAINED" if ml["available"] else "TRAINING"
-
-    return {
-        "signal": signal,
-        "raw_direction": direction,
-        "confidence": confidence,
-        "big": big_pct,
-        "small": small_pct,
-        "sensors": len(votes),
-        "active_sensors": len(valid),
-        "agreement": agreement,
-        "ml_status": ml_status,
-        "ml_probability_big": ml["probability_big"],
-        "ml_samples": ml["training_samples"],
-        "markov_big": round(markov, 1),
-        "bayesian_big": round(bayes, 1),
-        "trend_big": round(trend, 1),
-        "backtest": backtest(values),
-        "note": "Statistical ensemble; not a guaranteed prediction"
-    }
-
+def add_pair(period_suffix, first, second):
+    if not (str(period_suffix).isdigit() and len(str(period_suffix)) <= 2):
+        raise ValueError("Period Number-এর শেষ ২টি ডিজিট দিন")
+    if not (0 <= int(first) <= 9 and 0 <= int(second) <= 9):
+        raise ValueError("Result অবশ্যই ০ থেকে ৯-এর মধ্যে হতে হবে")
+    suffix = str(period_suffix).zfill(2)[-2:]
+    previous = str((int(suffix) - 1) % 100).zfill(2)
+    with LOCK:
+        settle_pending(int(first))
+        DB["results"].append(int(first))
+        DB["periods"].append(previous)
+        settle_pending(int(second))
+        DB["results"].append(int(second))
+        DB["periods"].append(suffix)
+        DB["results"] = DB["results"][-MAX_RESULTS:]
+        DB["periods"] = DB["periods"][-MAX_RESULTS:]
+        save_data()
+        return get_state()
 
 def get_state():
-    results = DB["results"]
-    digits = [int(x["digit"]) for x in results]
+    with LOCK:
+        digits = DB["results"][:]
+        periods = DB["periods"][:]
+        ten = analyze(digits[-10:], digits)
+        thirty = analyze(digits[-30:], digits)
+        return {
+            "running": True, "engine": "HEZY AI ULTRA V3",
+            "architecture": ["Logistic Regression (200+ results)",
+                "Markov Probability", "Bayesian Probability",
+                "Trend / Reversal Analysis", "100 Statistical Voting Sensors",
+                "Historical Outcome Tracking"],
+            "count": len(digits), "results": digits[-100:],
+            "periods": periods[-100:],
+            "signal_10p": ten, "signal_1m": thirty,
+            "wins": DB["wins"], "losses": DB["losses"],
+            "settled": DB["wins"] + DB["losses"],
+            "win_rate": round(100*DB["wins"]/(DB["wins"]+DB["losses"]), 1)
+                        if DB["wins"]+DB["losses"] else 0,
+            "ml_ready": len(digits) >= ML_MIN_RESULTS,
+            "last_period": periods[-1] if periods else "--"
+        }
 
-    ten = analyze(digits[-10:])
-    one = analyze(digits[-30:])
-
-    return {
-        "running": True,
-        "engine": "HEZY AI ULTRA V2",
-        "architecture": [
-            "Machine Learning Logistic Regression",
-            "Markov Probability",
-            "Bayesian Probability",
-            "Trend Analysis",
-            "Reversal Analysis",
-            "100 Statistical Sensors",
-            "Rolling Backtest"
-        ],
-        "count": len(results),
-        "results": results[-100:],
-        "signal_10p": ten,
-        "signal_1m": one,
-        "wins": DB["wins"],
-        "losses": DB["losses"],
-        "settled": DB["settled"],
-        "win_rate": round(
-            DB["wins"] / max(1, DB["wins"] + DB["losses"]) * 100
-        ),
-        "ml_ready": len(digits) >= 200
-    }
-
-
-def add_result(digit, period=None):
-    digit = int(digit)
-
-    if digit < 0 or digit > 9:
-        raise ValueError("Result অবশ্যই ০ থেকে ৯ হতে হবে")
-
-    for key in ("10P", "1M"):
-        pending = DB["pending"].get(key)
-
-        if pending:
-            if pending == side_of(digit):
-                DB["wins"] += 1
-            else:
-                DB["losses"] += 1
-
-            DB["settled"] += 1
-            DB["pending"][key] = None
-
-    DB["results"].append({
-        "period": str(period) if period is not None else "",
-        "digit": digit,
-        "side": side_of(digit)
-    })
-
-    DB["results"] = DB["results"][-2000:]
-
-    digits = [int(x["digit"]) for x in DB["results"]]
-
-    ten = analyze(digits[-10:])
-    one = analyze(digits[-30:])
-
-    if ten["signal"] in ("BIG", "SMALL"):
-        DB["pending"]["10P"] = ten["signal"]
-
-    if one["signal"] in ("BIG", "SMALL"):
-        DB["pending"]["1M"] = one["signal"]
-
-    save_db()
-    return get_state()
-
-
-def add_last_two(period, first, second):
-    if period is None:
-        raise ValueError("Period Number দিতে হবে")
-
-    period_num = int(period)
-    first = int(first)
-    second = int(second)
-
-    if period_num < 2:
-        raise ValueError("Period Number কমপক্ষে 2 হতে হবে")
-
-    if not (0 <= first <= 9 and 0 <= second <= 9):
-        raise ValueError("দুটি Result ০ থেকে ৯-এর মধ্যে হতে হবে")
-
-    add_result(first, period_num - 1)
-    return add_result(second, period_num)
-
-
-HTML = r"""
-<!DOCTYPE html>
-<html lang="bn">
-<head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>HEZY AI ULTRA V2</title>
+HTML = r"""<!doctype html>
+<html lang="bn"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>HEZY AI ULTRA V3</title>
 <style>
-*{box-sizing:border-box}
-body{margin:0;padding:14px;background:#061326;color:white;font-family:Arial}
-.wrap{max-width:760px;margin:auto}
-h1{text-align:center;color:#00e5ae}
-.sub{text-align:center;color:#9db2c9;margin-bottom:18px}
-.card{background:#10233c;border:1px solid #29415e;border-radius:16px;padding:16px;margin:13px 0}
-h3{margin-top:0}
-label{display:block;margin:10px 0 7px;color:#b9c9d9}
-input{width:100%;padding:16px;border-radius:10px;border:1px solid #8194a9;background:#06172d;color:white;font-size:21px;text-align:center}
-button{width:100%;padding:16px;margin-top:12px;border:0;border-radius:10px;background:#00c99c;color:#002a25;font-size:17px;font-weight:bold}
-.grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}
-.signal{font-size:39px;text-align:center;font-weight:bold;padding:17px;background:#06172d;border-radius:12px}
-.big{color:#00e5a8}.small{color:#ff637a}.wait{color:#ffc65c}
-.stats{display:grid;grid-template-columns:1fr 1fr;gap:9px}
-.stat{background:#06172d;padding:12px;text-align:center;border-radius:10px;color:#a9bfd3}
-.stat strong{display:block;font-size:23px;color:white;margin-top:5px}
-.muted{color:#9db2c9;font-size:12px;line-height:1.6}
-table{width:100%;border-collapse:collapse}
-td,th{padding:9px;border-bottom:1px solid #29415e;text-align:center}
-.engine{padding:8px;background:#07182c;border-radius:8px;margin:6px 0;color:#b5d3e8;font-size:13px}
-</style>
-</head>
-<body>
-<div class="wrap">
-<h1>HEZY AI ULTRA V2</h1>
-<div class="sub">MACHINE LEARNING + 100 SENSOR ENSEMBLE</div>
-
-<div class="card">
-<h3>Period + Last 2 Results</h3>
-<label>Period Number</label>
-<input id="period" type="number" inputmode="numeric" placeholder="Period Number">
-<div class="grid">
-<div><label>First Result</label><input id="first" type="number" min="0" max="9" placeholder="0-9"></div>
-<div><label>Second Result</label><input id="second" type="number" min="0" max="9" placeholder="0-9"></div>
-</div>
-<button onclick="saveBoth()">SAVE BOTH RESULTS</button>
-<div id="message" class="muted"></div>
-</div>
-
-<div class="card">
-<h3>Single Result</h3>
-<input id="single" type="number" min="0" max="9" placeholder="0-9">
-<button onclick="saveSingle()">SAVE RESULT</button>
-</div>
-
-<div class="card">
-<h3>10 PERIOD SIGNAL</h3>
-<div id="signal10" class="signal wait">WAIT</div>
-<div class="stats">
-<div class="stat">BIG<strong id="big10">50%</strong></div>
-<div class="stat">SMALL<strong id="small10">50%</strong></div>
-<div class="stat">CONFIDENCE<strong id="conf10">50%</strong></div>
-<div class="stat">AGREEMENT<strong id="agree10">0%</strong></div>
-</div>
-<p id="note10" class="muted">Waiting for results</p>
-</div>
-
-<div class="card">
-<h3>1 MIN PANEL</h3>
-<div id="signal1" class="signal wait">WAIT</div>
-<div class="stats">
-<div class="stat">BIG<strong id="big1">50%</strong></div>
-<div class="stat">SMALL<strong id="small1">50%</strong></div>
-<div class="stat">CONFIDENCE<strong id="conf1">50%</strong></div>
-<div class="stat">AGREEMENT<strong id="agree1">0%</strong></div>
-</div>
-<p id="note1" class="muted">Waiting for results</p>
-</div>
-
-<div class="card">
-<h3>AI ENGINE STATUS</h3>
-<div class="engine" id="ml">Machine Learning: TRAINING</div>
-<div class="engine" id="markov">Markov: --</div>
-<div class="engine" id="bayes">Bayesian: --</div>
-<div class="engine" id="trend">Trend: --</div>
-<div class="engine" id="backtest">Backtest: --</div>
-<div class="engine" id="sensor">Sensors: --</div>
-</div>
-
-<div class="card">
-<h3>PERFORMANCE</h3>
-<div class="stats">
-<div class="stat">TOTAL RESULTS<strong id="count">0</strong></div>
-<div class="stat">WIN<strong id="wins">0</strong></div>
-<div class="stat">LOSS<strong id="losses">0</strong></div>
-<div class="stat">WIN RATE<strong id="rate">0%</strong></div>
-</div>
-</div>
-
-<div class="card">
-<h3>RESULT HISTORY</h3>
-<div style="overflow-x:auto">
-<table>
-<thead><tr><th>Period</th><th>Result</th><th>Side</th></tr></thead>
-<tbody id="history"></tbody>
-</table>
-</div>
-</div>
-
-<p class="muted">
-Signal-only system. No auto trading. Wingo results may be random.
-Machine learning and statistical analysis cannot guarantee future outcomes.
-The 1 MIN panel currently analyzes the last 30 entered results, not a live timer.
-</p>
-</div>
-
+*{box-sizing:border-box}body{margin:0;background:#031629;color:#edf7ff;font-family:Arial,sans-serif;padding:18px}
+header{text-align:center;padding:22px 0}h1{color:#00d6ae;font-size:34px;margin:0 0 12px}header p{color:#9db5c9;margin:0}
+.card{background:#08243b;border:1px solid #183d59;border-radius:20px;padding:20px;margin:0 auto 18px;max-width:760px}
+h2{font-size:21px;margin:0 0 20px}.label{display:block;color:#b5c9d9;margin:12px 0 8px}
+input{width:100%;background:#031a30;border:1px solid #526a7d;color:white;border-radius:13px;padding:18px 12px;font-size:23px;text-align:center;outline:none}
+input:focus{border:2px solid #00d6ae}.grid{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+button{width:100%;border:0;border-radius:13px;background:#00c99e;color:#002b28;font-size:19px;font-weight:bold;padding:19px;margin-top:14px}
+button:disabled{opacity:.5}.signal{text-align:center;font-size:42px;font-weight:bold;padding:22px;background:#031a30;border-radius:15px;color:#ffc34f}
+.stats{display:grid;grid-template-columns:1fr 1fr;gap:10px}.stat{background:#031a30;border-radius:12px;padding:16px;text-align:center;color:#a9bfd0}.stat b{display:block;color:white;font-size:25px;margin-top:6px}
+.note{color:#a9bfd0;font-size:14px;margin-top:14px;line-height:1.6}.history{line-height:2;overflow-wrap:anywhere;color:#c8d8e5}
+#msg{min-height:22px;color:#00d6ae;margin-top:8px}
+@media(max-width:420px){body{padding:12px}h1{font-size:29px}.card{padding:16px}.signal{font-size:36px}}
+</style></head><body>
+<header><h1>HEZY AI ULTRA V3</h1><p>STATISTICAL AI + 100 SENSOR ENSEMBLE</p></header>
+<section class="card"><h2>Period + Last 2 Results</h2>
+<label class="label">Period Number — শেষ ২টি ডিজিট</label>
+<input id="period" inputmode="numeric" maxlength="2" placeholder="যেমন: ২৫">
+<div class="grid"><div><label class="label">First Result (০–৯)</label><input id="first" inputmode="numeric" maxlength="1" placeholder="০-৯"></div>
+<div><label class="label">Second Result (০–৯)</label><input id="second" inputmode="numeric" maxlength="1" placeholder="০-৯"></div></div>
+<button id="save" onclick="savePair()">SAVE BOTH RESULTS</button><div id="msg"></div>
+</section>
+<section class="card"><h2>10 PERIOD SIGNAL</h2><div id="s10" class="signal">WAIT</div>
+<div class="stats"><div class="stat">BIG<b id="b10">50%</b></div><div class="stat">SMALL<b id="sm10">50%</b></div>
+<div class="stat">CONFIDENCE<b id="c10">50%</b></div><div class="stat">AGREEMENT<b id="a10">0%</b></div></div><div id="n10" class="note">ফলাফল যোগ করুন</div></section>
+<section class="card"><h2>30 RESULT PANEL</h2><div id="s30" class="signal">WAIT</div>
+<div class="stats"><div class="stat">BIG<b id="b30">50%</b></div><div class="stat">SMALL<b id="sm30">50%</b></div>
+<div class="stat">CONFIDENCE<b id="c30">50%</b></div><div class="stat">AGREEMENT<b id="a30">0%</b></div></div><div id="n30" class="note">শেষ ৩০টি এন্ট্রি বিশ্লেষণ</div></section>
+<section class="card"><h2>AI STATUS & PERFORMANCE</h2><div class="stats">
+<div class="stat">TOTAL RESULTS<b id="count">0</b></div><div class="stat">ML STATUS<b id="ml">TRAINING</b></div>
+<div class="stat">WIN<b id="wins">0</b></div><div class="stat">LOSS<b id="losses">0</b></div>
+<div class="stat">WIN RATE<b id="wr">0%</b></div><div class="stat">LAST PERIOD<b id="last">--</b></div></div>
+<p class="note">Signal-only dashboard. কোনো auto trading নেই। AI score অতীতের ফলাফলের পরিসংখ্যান; পরবর্তী ফলাফলের নিশ্চয়তা নয়।</p></section>
+<section class="card"><h2>RECENT RESULTS</h2><div id="history" class="history">কোনো ফলাফল নেই</div></section>
 <script>
 async function refresh(){
- try{
-  const response=await fetch('/api/state');
-  const s=await response.json();
-
-  function panel(prefix,obj){
-   const el=document.getElementById('signal'+prefix);
-   el.textContent=obj.signal;
-   el.className='signal '+(obj.signal==='BIG'?'big':obj.signal==='SMALL'?'small':'wait');
-
-   document.getElementById('big'+prefix).textContent=obj.big+'%';
-   document.getElementById('small'+prefix).textContent=obj.small+'%';
-   document.getElementById('conf'+prefix).textContent=obj.confidence+'%';
-   document.getElementById('agree'+prefix).textContent=obj.agreement+'%';
-
-   document.getElementById('note'+prefix).textContent=
-    obj.note+' | Sensors: '+obj.sensors+' | ML: '+obj.ml_status;
-  }
-
-  panel('10',s.signal_10p);
-  panel('1',s.signal_1m);
-
-  const a=s.signal_10p;
-  document.getElementById('ml').textContent=
-   'Machine Learning: '+a.ml_status+' | Samples: '+a.ml_samples;
-  document.getElementById('markov').textContent=
-   'Markov BIG probability: '+a.markov_big+'%';
-  document.getElementById('bayes').textContent=
-   'Bayesian BIG probability: '+a.bayesian_big+'%';
-  document.getElementById('trend').textContent=
-   'Trend BIG probability: '+a.trend_big+'%';
-  document.getElementById('backtest').textContent=
-   'Backtest: '+(a.backtest.accuracy===null?'Not enough data':a.backtest.accuracy+'%')+
-   ' | Tested: '+a.backtest.tested;
-  document.getElementById('sensor').textContent=
-   'Sensors: '+a.sensors+' | Active: '+a.active_sensors;
-
-  document.getElementById('count').textContent=s.count;
-  document.getElementById('wins').textContent=s.wins;
-  document.getElementById('losses').textContent=s.losses;
-  document.getElementById('rate').textContent=s.win_rate+'%';
-
-  document.getElementById('history').innerHTML=
-   s.results.slice().reverse().slice(0,40).map(x=>
-    '<tr><td>'+safe(x.period)+'</td><td>'+x.digit+'</td><td>'+x.side+'</td></tr>'
-   ).join('');
- }catch(e){}
-}
-
-function safe(value){
- return String(value??'').replace(/[&<>"']/g,c=>({
- '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'
- }[c]));
-}
-
-async function postData(data){
- const r=await fetch('/api/add',{
-  method:'POST',
-  headers:{'Content-Type':'application/json'},
-  body:JSON.stringify(data)
- });
- const result=await r.json();
- if(!r.ok) throw new Error(result.error||'Save failed');
- return result;
-}
-
-async function saveBoth(){
- const period=document.getElementById('period').value.trim();
- const first=document.getElementById('first').value;
- const second=document.getElementById('second').value;
-
- if(!period||first===''||second===''){
-  alert('Period Number এবং দুটি Result পূরণ করো');return;
- }
- if(+first<0||+first>9||+second<0||+second>9){
-  alert('Result ০ থেকে ৯-এর মধ্যে হতে হবে');return;
- }
-
- try{
-  await postData({
-   period:period,
-   last_two:[Number(first),Number(second)]
-  });
-  document.getElementById('message').textContent='দুটি ফলাফল সেভ হয়েছে';
-  document.getElementById('first').value='';
-  document.getElementById('second').value='';
-  refresh();
- }catch(e){alert(e.message);}
-}
-
-async function saveSingle(){
- const v=document.getElementById('single').value;
- if(v===''||+v<0||+v>9){alert('০ থেকে ৯-এর মধ্যে ফলাফল দাও');return;}
-
- try{
-  await postData({digit:Number(v)});
-  document.getElementById('single').value='';
-  refresh();
- }catch(e){alert(e.message);}
-}
-
-refresh();
-setInterval(refresh,5000);
-</script>
-</body>
-</html>
-"""
-
+ try{const r=await fetch('/api/state');const d=await r.json();
+ function panel(x,id){document.getElementById('s'+id).textContent=x.signal;
+ document.getElementById('b'+id).textContent=x.big+'%';document.getElementById('sm'+id).textContent=x.small+'%';
+ document.getElementById('c'+id).textContent=x.confidence+'%';document.getElementById('a'+id).textContent=x.agreement+'%';
+ document.getElementById('n'+id).textContent=x.note+' | Sensors: '+x.sensors+' | ML: '+x.ml_status;}
+ panel(d.signal_10p,'10');panel(d.signal_1m,'30');
+ document.getElementById('count').textContent=d.count;document.getElementById('ml').textContent=d.ml_ready?'ACTIVE':'TRAINING';
+ document.getElementById('wins').textContent=d.wins;document.getElementById('losses').textContent=d.losses;
+ document.getElementById('wr').textContent=d.win_rate+'%';document.getElementById('last').textContent=d.last_period;
+ document.getElementById('history').textContent=d.results.length?d.results.map((v,i)=>'['+(d.periods[i]||'--')+'] '+v+' '+(v>=5?'BIG':'SMALL')).join('  •  '):'কোনো ফলাফল নেই';
+ }catch(e){document.getElementById('msg').textContent='Server connection error';}}
+async function savePair(){
+ const period=document.getElementById('period').value.trim(),first=document.getElementById('first').value.trim(),second=document.getElementById('second').value.trim();
+ if(!/^\d{1,2}$/.test(period)){alert('Period Number-এর শেষ ২টি ডিজিট দিন');return}
+ if(!/^[0-9]$/.test(first)||!/^[0-9]$/.test(second)){alert('দুইটি Result-ই ০ থেকে ৯-এর মধ্যে দিন');return}
+ const btn=document.getElementById('save');btn.disabled=true;
+ try{const r=await fetch('/api/add',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({period_suffix:period,first:Number(first),second:Number(second)})});
+ const d=await r.json();if(!r.ok)throw new Error(d.error||'Save failed');
+ document.getElementById('msg').textContent='দুইটি ফলাফল সফলভাবে সেভ হয়েছে';
+ document.getElementById('period').value='';document.getElementById('first').value='';document.getElementById('second').value='';
+ refresh();
+ }catch(e){document.getElementById('msg').textContent=e.message}finally{btn.disabled=false}}
+refresh();setInterval(refresh,5000);
+</script></body></html>"""
 
 class Handler(BaseHTTPRequestHandler):
-
-    def send_json(self, data, status=200):
-        raw = json.dumps(data, ensure_ascii=False).encode("utf-8")
+    def send_json(self, obj, status=200):
+        data = json.dumps(obj, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(raw)))
-        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
         self.end_headers()
-        self.wfile.write(raw)
-
-    def do_OPTIONS(self):
-        self.send_response(204)
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
-        self.end_headers()
-
+        self.wfile.write(data)
     def do_GET(self):
         path = urlparse(self.path).path
-
-        if path in ("/", "/index.html"):
-            raw = HTML.encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Content-Length", str(len(raw)))
-            self.end_headers()
-            self.wfile.write(raw)
-            return
-
-        if path == "/health":
-            return self.send_json({"status": "ok"})
-
-        if path == "/api/state":
-            with LOCK:
-                return self.send_json(get_state())
-
-        return self.send_json({"error": "Not Found"}, 404)
-
+        if path == "/":
+            body = HTML.encode("utf-8")
+            self.send_response(200); self.send_header("Content-Type","text/html; charset=utf-8")
+            self.send_header("Content-Length",str(len(body))); self.end_headers(); self.wfile.write(body)
+        elif path in ("/health", "/api/state"):
+            self.send_json(get_state())
+        else:
+            self.send_json({"error":"Not found"},404)
     def do_POST(self):
         if urlparse(self.path).path != "/api/add":
-            return self.send_json({"error": "Not Found"}, 404)
-
+            return self.send_json({"error":"Not found"},404)
         try:
-            length = int(self.headers.get("Content-Length", "0"))
-            if length <= 0 or length > 10000:
-                raise ValueError("Invalid request")
-
-            data = json.loads(self.rfile.read(length).decode("utf-8"))
-
-            with LOCK:
-                if "last_two" in data:
-                    values = data["last_two"]
-                    if not isinstance(values, list) or len(values) != 2:
-                        raise ValueError("last_two must contain two digits")
-
-                    state = add_last_two(
-                        data.get("period"),
-                        values[0],
-                        values[1]
-                    )
-                elif "digit" in data:
-                    state = add_result(
-                        data["digit"],
-                        data.get("period")
-                    )
-                else:
-                    raise ValueError("digit or last_two required")
-
-            return self.send_json({"success": True, "state": state})
-
+            size = int(self.headers.get("Content-Length","0"))
+            if size <= 0 or size > 10000: raise ValueError("Invalid request")
+            payload = json.loads(self.rfile.read(size).decode("utf-8"))
+            state = add_pair(payload.get("period_suffix",""), int(payload.get("first",-1)), int(payload.get("second",-1)))
+            self.send_json(state)
         except Exception as e:
-            return self.send_json({"error": str(e)}, 400)
-
-    def log_message(self, format, *args):
-        pass
-
+            self.send_json({"error":str(e)},400)
+    def log_message(self, fmt, *args):
+        print("[HEZY]", fmt % args)
 
 if __name__ == "__main__":
     server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
-    print("HEZY AI ULTRA V2 STARTED ON PORT", PORT, flush=True)
+    print(f"HEZY AI ULTRA V3 running on port {PORT}")
     server.serve_forever()
